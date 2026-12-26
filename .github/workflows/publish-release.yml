@@ -1,0 +1,73 @@
+name: Publish ZWRT U-Boot release
+
+# Runs after the upstream `build-installers.yml` workflow finishes successfully and
+# uploads its artifacts to a GitHub Release. Kept separate so upstream's own
+# workflow file stays byte-identical (easier to rebase on upstream changes).
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "build-installers.yml run id whose artifacts to publish"
+        required: true
+      tag:
+        description: "release tag (default zwrt-uboot-YYYYMMDD)"
+        required: false
+        default: ""
+      prerelease:
+        description: "mark as prerelease"
+        required: false
+        type: boolean
+        default: false
+  workflow_run:
+    workflows: ["Build ZWRT U-Boot & Installers"]
+    types: [completed]
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    steps:
+      - name: Resolve run id and download artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          RUN_ID="${{ inputs.run_id }}"
+          if [[ -z "${RUN_ID}" ]]; then RUN_ID="${{ github.event.workflow_run.id }}"; fi
+          echo "RUN_ID=${RUN_ID}" >> "$GITHUB_ENV"
+          mkdir -p dist
+          gh run download "${RUN_ID}" --repo "${{ github.repository }}" --dir dist --pattern 'zwrt-uboot-artifacts'
+          # flatten: artifact is downloaded into dist/zwrt-uboot-artifacts/
+          mv dist/zwrt-uboot-artifacts/* dist/ 2>/dev/null || true
+          rmdir dist/zwrt-uboot-artifacts 2>/dev/null || true
+          ls -l dist | head -30
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_IN: ${{ inputs.tag }}
+          PRE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          TAG="${TAG_IN:-zwrt-uboot-$(date +%Y%m%d)}"
+          FLAGS=()
+          if [[ "${PRE}" == "true" ]]; then FLAGS+=(--prerelease); fi
+          if gh release view "${TAG}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber --repo "${{ github.repository }}"
+          else
+            TARGET="${{ github.event.workflow_run.head_sha }}"
+            if [[ -n "${TARGET}" ]]; then
+              gh release create "${TAG}" dist/* --repo "${{ github.repository }}" \
+                --title "ZWRT U-Boot ${TAG}" --target "${TARGET}" --generate-notes "${FLAGS[@]}"
+            else
+              gh release create "${TAG}" dist/* --repo "${{ github.repository }}" \
+                --title "ZWRT U-Boot ${TAG}" --generate-notes "${FLAGS[@]}"
+            fi
+          fi
+          gh release view "${TAG}" --repo "${{ github.repository }}" \
+            --json name,isPrerelease,assets --jq '"\(.name) prerelease=\(.isPrerelease)", (.assets[] | "\(.size)\t\(.name)")'
