@@ -76,7 +76,9 @@ jobs:
           read -r -a SLUGS <<< "$BOARDS_INPUT"
           for slug in "${SLUGS[@]}"; do
             [[ "$slug" == *_probe ]] && continue
-            uimg="$(ls -1 out/${slug}-zx27913*-uboot*.uimg 2>/dev/null | head -n 1 || true)"
+            # NB: 'probe-ro-' sorts before plain 'uboot' alphabetically, so the
+            # old `head -n 1` silently embedded the PROBE-RO image. Exclude it.
+            uimg="$(ls -1 out/${slug}-zx27913*-uboot*.uimg 2>/dev/null | grep -v probe-ro | head -n 1 || true)"
             test -s "$uimg"
             bash tools/zwrt_zte/build_installer.sh \
               --board "$slug" \
