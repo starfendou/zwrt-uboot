@@ -56,6 +56,7 @@ BOARD_ORDER = [
     "f7615mv3",
     "f7615mv30",
     "f7615uv3b",
+    "f7615tv3_4m",
     # Star-net 2m ZX279133 boards
     "sg350h",
     "sg651h",
@@ -66,6 +67,7 @@ BOARD_ORDER = [
     "hx5_9salite",
     # Skyworth 2m ZX279133 boards
     "d849n_cu",
+    "d849n_cm",
     "sk_d840l",
     "sk_d840n",
     "sk_d841n",
@@ -76,8 +78,11 @@ BOARD_ORDER = [
     "g7615a",
     "cmdc_hx5_fm1pro",
     "zte_hx5_fm1pro",
+    "g301",
     # ZX279132 1 GiB DDR / 512 MiB 4K-page SPI-NAND
     "g100",
+    # ZTE 3m ZX279133 boards with custom virgin tail slot window
+    "g7716v6",
 ]
 
 
@@ -281,6 +286,8 @@ def parse_one_board(dts_path: str, include_dirs: list, colliding_models: set, ov
     # Physical NAND Fixed Partitions (SPIFC or Denali; never virtual mtd-concat)
     spifc = soc["children"].get("spi@10d0f000")
     denali = soc["children"].get("nand-controller@1000000") or soc["children"].get("nand@1000000")
+    has_spifc = 1 if is_node_okay(spifc, False) else 0
+    has_denali = 1 if is_node_okay(denali, False) else 0
     parts_children = None
     if is_node_okay(spifc, False) and "flash@0" in spifc["children"] and "partitions" in spifc["children"]["flash@0"]["children"]:
         parts_children = spifc["children"]["flash@0"]["children"]["partitions"]["children"]
@@ -574,6 +581,28 @@ def parse_one_board(dts_path: str, include_dirs: list, colliding_models: set, ov
     has_unmapped_tail_bbt = (fence_end < flash_total_est) and (len(tail_ro_parts) == 0)
     has_dts_tail_bbt = int(ovr.get("has_dts_tail_bbt", 1 if (has_explicit_bbt or has_unmapped_tail_bbt) else 0))
 
+    if slug == "g7615":
+        # Unify ZWRT U-Boot default layout for G7615 to 2-partition kernel(12M) + ubi(229M)
+        # [0x00d00000..0x01900000) + [0x01a00000..fence_end) without touching Linux A/B DTS.
+        user_parts = [
+            {
+                "name": "kernel",
+                "dts_label": "kernel",
+                "offset": 0x00d00000,
+                "size": 0x00c00000,
+                "dts_read_only": False,
+                "is_ubi": False,
+            },
+            {
+                "name": "ubi",
+                "dts_label": "ubi",
+                "offset": 0x01a00000,
+                "size": fence_end - 0x01a00000,
+                "dts_read_only": False,
+                "is_ubi": True,
+            },
+        ]
+
     kern_part = next((p for p in user_parts if p["name"] == "kernel"), user_parts[0])
     ubi_cands = [p for p in user_parts if p["name"] in ("ubi", "rootfs") or p["name"] in CONCAT_UBI_LABELS]
     ubi_part = ubi_cands[-1] if ubi_cands else user_parts[-1]
@@ -634,6 +663,8 @@ def parse_one_board(dts_path: str, include_dirs: list, colliding_models: set, ov
         "mtd1_size": mtd1_size,
         "stock_env_size": stock_env_size,
         "nand_page_size": nand_page_size,
+        "has_spifc": has_spifc,
+        "has_denali": has_denali,
         "ext_phy_mdio_bus": ext_phy_mdio_bus,
         "ext_phy_addr": ext_phy_addr,
         "has_ext_lan1": has_ext_lan1,
@@ -842,6 +873,19 @@ def emit_defconfig(b: dict, force_probe: bool = False) -> str:
         if b.get("has_ext_lan1", 1)
         else "# CONFIG_ZTE_ZX27913X_LAN1_2G5 is not set"
     )
+    has_denali = bool(
+        is_probe
+        or b.get("has_denali", b["slug"] in ("fxm6000", "dcmg150", "sg350h", "hx5_9salite"))
+    )
+    has_spifc = bool(
+        is_probe
+        or b.get("has_spifc", b["slug"] not in ("fxm6000", "dcmg150"))
+    )
+    nand_lines = (
+        ("CONFIG_ZTE_ZX27913X_DENALI_NAND=y" if has_denali else "# CONFIG_ZTE_ZX27913X_DENALI_NAND is not set")
+        + "\n"
+        + ("CONFIG_ZTE_ZX27913X_SPIFC_NAND=y" if has_spifc else "# CONFIG_ZTE_ZX27913X_SPIFC_NAND is not set")
+    )
     probe_lines = (
         "CONFIG_ZWRT_PROBE_EDITION=y\nCONFIG_ZWRT_WEB_RECOVERY=y"
         if is_probe
@@ -880,6 +924,7 @@ CONFIG_NET=y
 CONFIG_DM_ETH=y
 CONFIG_ZTE_ZX27913X_ETH=y
 {lan1_line}
+{nand_lines}
 {probe_lines}
 CONFIG_CC_OPTIMIZE_FOR_SIZE=y
 CONFIG_LTO=y
@@ -898,7 +943,9 @@ CONFIG_LTO=y
 # CONFIG_POWER is not set
 # CONFIG_SYS_LONGHELP is not set
 # CONFIG_SYS_XTRACE is not set
+# CONFIG_CMDLINE_EDITING is not set
 # CONFIG_AUTO_COMPLETE is not set
+# CONFIG_CONSOLE_FLUSH_SUPPORT is not set
 # CONFIG_REGEX is not set
 # CONFIG_LZ4 is not set
 # CONFIG_FIT is not set
@@ -968,7 +1015,7 @@ CONFIG_LOGLEVEL=0
 # CONFIG_CMD_MEMINFO is not set
 # CONFIG_CMD_PANIC is not set
 CONFIG_LOCALVERSION=""
-CONFIG_LOCALVERSION_AUTO=y
+# CONFIG_LOCALVERSION_AUTO is not set
 """
 
 
@@ -1014,6 +1061,23 @@ config ZWRT_PROBE_EDITION
 config ZWRT_WEB_RECOVERY
 \tbool "Compile pure-RAM Web/Telnet/DNS/UDP:37541 recovery suite (`httpd`)"
 \tdefault y
+
+config ZTE_ZX27913X_DENALI_NAND
+\tbool "Compile Denali parallel NAND fallback driver (ZX279133/ZX279131)"
+\tdefault y if !ZWRT_BOARD_SR1010
+\thelp
+\t  Enables runtime Denali parallel-NAND controller support for ZX279133
+\t  and ZX279131 boards. Disable on pure SPI-NAND targets with tight
+\t  256 KiB single-slot budgets (such as ZXSLC SR1010).
+
+config ZTE_ZX27913X_SPIFC_NAND
+\tbool "Compile SPIFC SPI-NAND controller driver"
+\tdefault y if (!ZWRT_BOARD_FXM6000 && !ZWRT_BOARD_DCMG150) || ZWRT_PROBE_EDITION
+\thelp
+\t  Enables runtime SPIFC SPI-NAND controller support and the SPI-NAND
+\t  chip ID table. Disabled by default on pure Denali parallel-NAND
+\t  256 KiB tight-budget production targets (CMCC FXM6000, CMDC DCMG150)
+\t  while remaining enabled on all SPI-NAND, dual-NAND, and PROBE-RO builds.
 
 config ZTE_ZX27913X_LAN1_2G5
 \tbool "Enable lan1 2.5G RJ45 port in U-Boot recovery (ZX279201 10GBASE-R or Direct-SoC XMAC0/XMAC1)"
@@ -1175,6 +1239,19 @@ def emit_one_profile_header(b: dict) -> str:
     else:
         out.append("#define BOARD_RO_PART_COUNT       0U")
         out.append('#define BOARD_RO_PART_ITEMS       { "", 0U, 0U, 0U }')
+
+    # Per-board dual-slot offset override inside the 3 MiB boot partition.
+    # G7716V6 carries two 384 KiB signed OEM blobs @0x140000 and @0x1a0000,
+    # so Slot A/B move into the virgin [0x200000, 0x280000) window.
+    board_slot_overrides = {
+        "g7716v6": (0x00200000, 0x00240000),
+    }
+    if b["slug"] in board_slot_overrides:
+        sa, sb = board_slot_overrides[b["slug"]]
+        out.append("")
+        out.append("/* Stock factory boot data leaves a board-specific virgin tail window */")
+        out.append(f"#define BOARD_UBOOT_SLOT_A_OFF    0x{sa:08x}U")
+        out.append(f"#define BOARD_UBOOT_SLOT_B_OFF    0x{sb:08x}U")
 
     out.append("")
     out.append(f"#endif /* {guard} */")

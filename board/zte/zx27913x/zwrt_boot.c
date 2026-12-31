@@ -773,6 +773,11 @@ static __maybe_unused void zwrt_warm_cookie_write(ulong addr, bool arm)
 }
 #endif
 
+#if BOARD_SR1010_AES_FIT
+static u8 g_sr1010_versioninfo[1400];
+static bool g_sr1010_versioninfo_valid;
+#endif
+
 /* Reconstructed from reference @ 0x8100f078..0x8100f2d4 */
 noinline int zwbm_read(struct zwbm_record *out)
 {
@@ -1120,6 +1125,82 @@ static void fdt_enable_stock_spifc(void *fdt)
 	}
 }
 
+/*
+ * True only when [off, off + size) begins a UBI image on flash: its first
+ * good PEB has a CRC32-verified UBI EC header whose image_seq differs from
+ * the preceding good PEB (rejecting mid-image offsets).
+ */
+static noinline bool zwrt_flash_offset_is_ubi_start(u32 off, u32 size)
+{
+	u32 seq, prev_seq, cur = off, tries;
+
+	if ((off % SPINAND_BLK_SIZE) || size < SPINAND_BLK_SIZE ||
+	    off > 0xffffffffU - size)
+		return false;
+	for (tries = 0; tries < 4U && cur + SPINAND_BLK_SIZE <= off + size;
+	     tries++, cur += SPINAND_BLK_SIZE) {
+		if (!zx_spifc_block_is_bad(cur / SPINAND_BLK_SIZE))
+			break;
+	}
+	if (cur + SPINAND_BLK_SIZE > off + size ||
+	    !zx_ubi_read_blk_ec_seq(cur / SPINAND_BLK_SIZE, &seq))
+		return false;
+	for (tries = 1U; tries <= 4U && off >= tries * SPINAND_BLK_SIZE; tries++) {
+		u32 prev = off - tries * SPINAND_BLK_SIZE;
+
+		if (zx_spifc_block_is_bad(prev / SPINAND_BLK_SIZE))
+			continue;
+		if (zx_ubi_read_blk_ec_seq(prev / SPINAND_BLK_SIZE, &prev_seq) &&
+		    prev_seq == seq)
+			return false;
+		break;
+	}
+	return true;
+}
+
+static bool zwpt_table_matches_flash_ubi(const struct zwpt_table *tbl)
+{
+	u32 i, ubi_parts = 0;
+
+	for (i = 0; i < tbl->count; i++) {
+		const char *lbl = tbl->parts[i].name;
+
+		if (strcmp(lbl, "rootfs") && strcmp(lbl, "ubi"))
+			continue;
+		if (!zx_spifc_range_is_writable(tbl->parts[i].offset, tbl->parts[i].size))
+			continue;
+		ubi_parts++;
+		if (!zwrt_flash_offset_is_ubi_start(tbl->parts[i].offset, tbl->parts[i].size))
+			return false;
+	}
+	return ubi_parts > 0;
+}
+
+static bool fdt_partitions_match_flash_ubi(void *fdt, int parts_node)
+{
+	int sub, ubi_parts = 0;
+
+	fdt_for_each_subnode(sub, fdt, parts_node) {
+		const char *lbl = fdt_getprop(fdt, sub, "label", NULL);
+		int rlen = 0;
+		const fdt32_t *reg = fdt_getprop(fdt, sub, "reg", &rlen);
+		u32 p_off, p_sz;
+
+		if (!lbl || !reg || rlen != 8)
+			continue;
+		if (strcmp(lbl, "rootfs") && strcmp(lbl, "ubi"))
+			continue;
+		p_off = be32_to_cpu(reg[0]);
+		p_sz  = be32_to_cpu(reg[1]);
+		if (!zx_spifc_range_is_writable(p_off, p_sz))
+			continue;
+		ubi_parts++;
+		if (!zwrt_flash_offset_is_ubi_start(p_off, p_sz))
+			return false;
+	}
+	return ubi_parts > 0;
+}
+
 static void sync_fdt_partitions(void *fdt)
 {
 	struct zwpt_table tbl;
@@ -1182,6 +1263,21 @@ static void sync_fdt_partitions(void *fdt)
 		needs_sync = true;
 
 	if (!needs_sync) {
+		fdt_pack(fdt);
+		return;
+	}
+
+	/*
+	 * Stale custom G76P/ZWPT guard: only when the saved custom table's
+	 * rootfs/ubi offset(s) do NOT start a UBI image on flash while the
+	 * FIT DTB's own rootfs/ubi offset(s) DO, keep the FIT DTB untouched
+	 * so Linux does not attach UBI mid-image and panic. Valid custom
+	 * layouts (matching flash or fresh/empty flash) remain honored.
+	 */
+	if (!zwpt_table_matches_flash_ubi(&tbl) &&
+	    fdt_partitions_match_flash_ubi(fdt, parts_node)) {
+		printf("zwrtboot: stale zwpt '%s'; keeping FIT DTB\n",
+		       zwpt_active_layout_name());
 		fdt_pack(fdt);
 		return;
 	}
@@ -1254,6 +1350,50 @@ static noinline void fdt_set_kv(void *fdt, int ch, const char *k, const char *v)
 {
 	(void)fdt_setprop(fdt, ch, k, v, (int)strlen(v) + 1);
 }
+
+#if !BOARD_IS_ZX279132
+/*
+ * True when [base, base+size) already overlaps any active child of /reserved-memory
+ * in the target firmware DTB. Prevents Linux "OF: reserved mem: OVERLAP DETECTED!"
+ * if a custom/foreign DTB already reserves the warm-cookie page.
+ */
+static bool fdt_reserved_overlaps(void *fdt, int rm, u64 base, u64 size)
+{
+	const fdt32_t *p;
+	int c;
+
+	if (!size || size > ~0ULL - base)
+		return true;
+	p = fdt_getprop(fdt, rm, "#address-cells", NULL);
+	if (p && fdt32_to_cpu(*p) != 2U)
+		return true;
+	p = fdt_getprop(fdt, rm, "#size-cells", NULL);
+	if (p && fdt32_to_cpu(*p) != 2U)
+		return true;
+
+	for (c = fdt_first_subnode(fdt, rm); c >= 0; c = fdt_next_subnode(fdt, c)) {
+		const char *st = fdt_getprop(fdt, c, "status", NULL);
+		const fdt32_t *reg;
+		int rl, off;
+
+		if (st && !strcmp(st, "disabled"))
+			continue;
+		reg = fdt_getprop(fdt, c, "reg", &rl);
+		if (!reg || rl < 16)
+			continue;
+		for (off = 0; off + 4 <= rl / 4; off += 4) {
+			u64 rbase = ((u64)fdt32_to_cpu(reg[off + 0]) << 32) | fdt32_to_cpu(reg[off + 1]);
+			u64 rsize = ((u64)fdt32_to_cpu(reg[off + 2]) << 32) | fdt32_to_cpu(reg[off + 3]);
+
+			if (!rsize || rsize > ~0ULL - rbase)
+				continue;
+			if (base < rbase + rsize && rbase < base + size)
+				return true;
+		}
+	}
+	return false;
+}
+#endif
 
 static noinline int handoff_to_linux_kernel(ulong k_load, ulong k_entry, ulong kern_len,
 				   u32 dtb_len, bool use_tramp)
@@ -1713,6 +1853,11 @@ noinline int zwrt_boot_ram_image(const u8 *buf, u32 len, bool sync_dtb_parts)
 				fdt_set_kv(fdt_dst, ch, "syzygy,soc", BOARD_SOC_NAME);
 				fdt_set_kv(fdt_dst, ch, "syzygy,layout", lay);
 			}
+#if BOARD_SR1010_AES_FIT
+			if (g_sr1010_versioninfo_valid)
+				fdt_setprop(fdt_dst, ch, "versioninfo",
+					    g_sr1010_versioninfo, sizeof(g_sr1010_versioninfo));
+#endif
 #if ZWRT_USE_MTD1_CFG_POOL
 			{
 				__be32 wc[2] = { cpu_to_be32((u32)ZWRT_WARM_COOKIE_ADDR), cpu_to_be32(0x20U) };
@@ -1735,13 +1880,15 @@ noinline int zwrt_boot_ram_image(const u8 *buf, u32 len, bool sync_dtb_parts)
 				}
 				if (rm >= 0) {
 					u64 pg_base = (u64)(ZWRT_WARM_COOKIE_ADDR & ~0xfffUL);
-					int wn = fdt_subnode_offset(fdt_dst, rm, "zwrt-warm-cookie@8f9ff000");
-					if (wn < 0)
-						wn = fdt_add_subnode(fdt_dst, rm, "zwrt-warm-cookie@8f9ff000");
-					if (wn >= 0) {
-						__be64 r64[2] = { cpu_to_be64(pg_base), cpu_to_be64(0x1000ULL) };
-						fdt_setprop(fdt_dst, wn, "reg", r64, sizeof(r64));
-						fdt_setprop(fdt_dst, wn, "no-map", NULL, 0);
+					if (!fdt_reserved_overlaps(fdt_dst, rm, pg_base, 0x1000ULL)) {
+						int wn = fdt_subnode_offset(fdt_dst, rm, ZWRT_WARM_COOKIE_NODE);
+						if (wn < 0)
+							wn = fdt_add_subnode(fdt_dst, rm, ZWRT_WARM_COOKIE_NODE);
+						if (wn >= 0) {
+							__be64 r64[2] = { cpu_to_be64(pg_base), cpu_to_be64(0x1000ULL) };
+							fdt_setprop(fdt_dst, wn, "reg", r64, sizeof(r64));
+							fdt_setprop(fdt_dst, wn, "no-map", NULL, 0);
+						}
 					}
 				}
 			}
@@ -1750,8 +1897,10 @@ noinline int zwrt_boot_ram_image(const u8 *buf, u32 len, bool sync_dtb_parts)
 			cfg_reg[0] = cpu_to_be32(ZWRT_BOOTMETA_OFF);
 			cfg_reg[1] = cpu_to_be32(ZWRT_BOOTMETA_SIZE);
 #endif
-			fdt_setprop(fdt_dst, ch, "zwrt,cfg-region", cfg_reg, sizeof(cfg_reg));
-			fdt_setprop(fdt_dst, ch, "syzygy,cfg-region", cfg_reg, sizeof(cfg_reg));
+			if (cfg_reg[1] != 0) {
+				fdt_setprop(fdt_dst, ch, "zwrt,cfg-region", cfg_reg, sizeof(cfg_reg));
+				fdt_setprop(fdt_dst, ch, "syzygy,cfg-region", cfg_reg, sizeof(cfg_reg));
+			}
 		}
 	}
 	fdt_enable_stock_spifc((void *)ZWRT_DTB_STAGE_ADDR);
@@ -1843,11 +1992,39 @@ static int zx_poll_uart_abort(void)
 	return ZX_ABORT_NONE;
 }
 
+/* Returns 1 if active LAN link brought up, 0 if no active port yet, -1 on eth_init failure */
+static noinline int zx_net_abort_try_bringup(struct udevice **dev_out, u8 our_mac[6], u32 *our_ip_be_out)
+{
+	struct udevice *dev = *dev_out;
+	const char *ip_str;
+
+	if (!dev)
+		dev = eth_get_dev();
+	if (!dev && uclass_first_device_err(UCLASS_ETH, &dev))
+		dev = NULL;
+	*dev_out = dev;
+	if (!dev || eth_init() < 0)
+		return -1;
+	if (!zx_eth_get_active_mask()) {
+		eth_halt();
+		return 0;
+	}
+	memcpy(our_mac, ((struct eth_pdata *)dev_get_plat(dev))->enetaddr, 6);
+	ip_str = env_get("ipaddr");
+	if (!ip_str || !*ip_str)
+		ip_str = "192.168.1.1";
+	zwrt_sync_net_ip_vars(ip_str, env_get("serverip"));
+	*our_ip_be_out = string_to_ip(ip_str).s_addr;
+	printf("zwrtboot: LAN mask=0x%x UDP:%u\n",
+	       zx_eth_get_active_mask(), ZX_NET_ABORT_LISTEN_PORT);
+	return 1;
+}
+
 int zx_net_abort_poll_window(u32 default_window_ms)
 {
 	const char *dis = env_get("disable_net_abort");
 	const char *win_s = env_get("failsafe_wait_ms") ?: env_get("net_abort_ms");
-	const char *ip_str, *kname = NULL;
+	const char *kname = NULL;
 	struct udevice *dev = NULL;
 	u8 our_mac[6] = { 0 };
 	static const u8 bcast_mac[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
@@ -1856,7 +2033,7 @@ int zx_net_abort_poll_window(u32 default_window_ms)
 	bool net_en = !(dis && (!strcmp(dis, "1") || !strcasecmp(dis, "true")));
 	bool eth_up = false, los_state = false;
 	int uart_res = ZX_ABORT_NONE;
-	ulong t0, last_key_ms = 0, last_wdt_ms = 0;
+	ulong t0, last_key_ms = 0, last_wdt_ms = 0, last_link_ms = 0;
 
 	if (win_s) {
 		while (*win_s == ' ' || *win_s == '\t') win_s++;
@@ -1885,24 +2062,10 @@ int zx_net_abort_poll_window(u32 default_window_ms)
 
 	/* Bring up UDP :37541 listener only if physical LAN carrier is active (< 2 ms check when unplugged) */
 	if (net_en && zx_eth_any_phy_linked_fast()) {
-		dev = eth_get_dev();
-		if (!dev && uclass_first_device_err(UCLASS_ETH, &dev))
-			dev = NULL;
-		if (dev && eth_init() >= 0) {
-			if (zx_eth_get_active_mask()) {
-				eth_up = true;
-				memcpy(our_mac, ((struct eth_pdata *)dev_get_plat(dev))->enetaddr, 6);
-				ip_str = env_get("ipaddr");
-				if (!ip_str || !*ip_str)
-					ip_str = "192.168.1.1";
-				zwrt_sync_net_ip_vars(ip_str, env_get("serverip"));
-				our_ip_be = string_to_ip(ip_str).s_addr;
-				printf("zwrtboot: LAN mask=0x%x UDP:%u\n",
-				       zx_eth_get_active_mask(), ZX_NET_ABORT_LISTEN_PORT);
-			} else {
-				eth_halt();
-			}
-		}
+		int rc = zx_net_abort_try_bringup(&dev, our_mac, &our_ip_be);
+		eth_up = (rc > 0);
+		if (rc < 0)
+			net_en = false;
 	} else if (!blink_los) {
 		return ZX_ABORT_NONE;
 	}
@@ -1935,8 +2098,19 @@ int zx_net_abort_poll_window(u32 default_window_ms)
 			break;
 
 		if (!eth_up) {
-			udelay(1000);
-			continue;
+			if (net_en && (elapsed - last_link_ms) >= 200UL) {
+				last_link_ms = elapsed;
+				if (zx_eth_any_phy_linked_fast()) {
+					int rc = zx_net_abort_try_bringup(&dev, our_mac, &our_ip_be);
+					eth_up = (rc > 0);
+					if (rc < 0)
+						net_en = false;
+				}
+			}
+			if (!eth_up) {
+				udelay(1000);
+				continue;
+			}
 		}
 		plen = eth_get_ops(dev)->recv(dev, 0, &pkt);
 		if (plen <= 0) {
@@ -2044,6 +2218,261 @@ button_triggered:
 }
 
 /*
+ * Minimal pure-C AES-128-ECB decryptor + SR1010 encrypted-slot FIT loader
+ * (compiled ONLY when BOARD_SR1010_AES_FIT != 0; 0 bytes on all other boards).
+ */
+#if BOARD_SR1010_AES_FIT
+static const u8 sr1010_aes_sbox[256] = {
+	0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+	0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+	0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+	0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+	0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+	0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+	0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+	0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+	0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+	0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+	0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+	0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+	0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+	0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+	0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+	0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+};
+
+static inline u8 sr_xtime(u8 x) { return (u8)((x << 1) ^ ((x & 0x80U) ? 0x1bU : 0U)); }
+static inline u8 sr_gmul(u8 a, u8 b)
+{
+	u8 p = 0;
+	int i;
+	for (i = 0; i < 8; i++) {
+		if (b & 1U)
+			p ^= a;
+		a = sr_xtime(a);
+		b >>= 1;
+	}
+	return p;
+}
+
+static noinline void sr1010_aes128_ecb_decrypt(u8 *buf, u32 len)
+{
+	static const u8 key[16] = {
+		'S','R','1','0','1','0','3','8','c','0','9','f','f','b','9','8'
+	};
+	static const u8 rcon[10] = { 1, 2, 4, 8, 16, 32, 64, 128, 27, 54 };
+	u8 rk[176], isbox[256];
+	u32 i, off;
+
+	for (i = 0; i < 256; i++)
+		isbox[sr1010_aes_sbox[i]] = (u8)i;
+	memcpy(rk, key, 16);
+	for (i = 4; i < 44; i++) {
+		u8 t[4];
+		memcpy(t, rk + (i - 1) * 4, 4);
+		if ((i & 3U) == 0U) {
+			u8 tmp = t[0];
+			t[0] = sr1010_aes_sbox[t[1]] ^ rcon[i / 4 - 1];
+			t[1] = sr1010_aes_sbox[t[2]];
+			t[2] = sr1010_aes_sbox[t[3]];
+			t[3] = sr1010_aes_sbox[tmp];
+		}
+		rk[i * 4 + 0] = rk[(i - 4) * 4 + 0] ^ t[0];
+		rk[i * 4 + 1] = rk[(i - 4) * 4 + 1] ^ t[1];
+		rk[i * 4 + 2] = rk[(i - 4) * 4 + 2] ^ t[2];
+		rk[i * 4 + 3] = rk[(i - 4) * 4 + 3] ^ t[3];
+	}
+
+	for (off = 0; off + 16U <= len; off += 16U) {
+		u8 s[16], tmp;
+		int r;
+		memcpy(s, buf + off, 16);
+		for (i = 0; i < 16; i++)
+			s[i] ^= rk[160 + i];
+		for (r = 9; r >= 0; r--) {
+			/* InvShiftRows */
+			tmp = s[13]; s[13] = s[9];  s[9]  = s[5];  s[5]  = s[1];  s[1]  = tmp;
+			tmp = s[2];  s[2]  = s[10]; s[10] = tmp;
+			tmp = s[6];  s[6]  = s[14]; s[14] = tmp;
+			tmp = s[3];  s[3]  = s[7];  s[7]  = s[11]; s[11] = s[15]; s[15] = tmp;
+			/* InvSubBytes + AddRoundKey */
+			for (i = 0; i < 16; i++)
+				s[i] = isbox[s[i]] ^ rk[r * 16 + i];
+			/* InvMixColumns (skip on final round r==0) */
+			if (r > 0) {
+				for (i = 0; i < 16; i += 4) {
+					u8 a0 = s[i], a1 = s[i + 1], a2 = s[i + 2], a3 = s[i + 3];
+					s[i + 0] = sr_gmul(a0, 14) ^ sr_gmul(a1, 11) ^ sr_gmul(a2, 13) ^ sr_gmul(a3, 9);
+					s[i + 1] = sr_gmul(a0, 9)  ^ sr_gmul(a1, 14) ^ sr_gmul(a2, 11) ^ sr_gmul(a3, 13);
+					s[i + 2] = sr_gmul(a0, 13) ^ sr_gmul(a1, 9)  ^ sr_gmul(a2, 14) ^ sr_gmul(a3, 11);
+					s[i + 3] = sr_gmul(a0, 11) ^ sr_gmul(a1, 13) ^ sr_gmul(a2, 9)  ^ sr_gmul(a3, 14);
+				}
+			}
+		}
+		memcpy(buf + off, s, 16);
+	}
+}
+
+static inline void wr_le32_unaligned(u8 *p, u32 v)
+{
+	p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24);
+}
+
+static int sr1010_scan_slot_hdr(u32 slot_off, u32 slot_span, u8 hdr_out[0x200],
+				u32 *hdr_flash_off_out, u32 *serial_out)
+{
+	static const u8 kmagic[16] = {
+		0x33,0x33,0x33,0x33,0xcc,0xcc,0xcc,0xcc,0x88,0x88,0x88,0x88,0xdd,0xdd,0xdd,0xdd
+	};
+	static const u8 imagic[16] = {
+		0x33,0x33,0x33,0x33,0x66,0x66,0x66,0x66,0x99,0x99,0x99,0x99,0xcc,0xcc,0xcc,0xcc
+	};
+	u8 probe[32];
+	u32 ofs;
+
+	if (slot_span <= BOARD_STAGE2_SKIP_BYTES + SPINAND_BLK_SIZE)
+		return -ENOENT;
+	/* Fast pre-check: KERNEL_MAGIC must sit right after Stage-2 (skipping bad blocks) */
+	if (zx_nand_read_skip_bad(slot_off + BOARD_STAGE2_SKIP_BYTES,
+				  slot_span - BOARD_STAGE2_SKIP_BYTES, probe, sizeof(probe)))
+		return -ENOENT;
+	if (memcmp(probe, kmagic, 16))
+		return -ENOENT;
+
+	for (ofs = BOARD_STAGE2_SKIP_BYTES; ofs + 0x200U <= slot_span; ofs += SPINAND_BLK_SIZE) {
+		u32 foff = slot_off + ofs;
+		u32 blk = foff / SPINAND_BLK_SIZE;
+		u8 ecc = 0;
+
+		if (zx_spifc_block_is_bad(blk))
+			continue;
+		if (zx_spifc_read_page_raw(blk * SPINAND_PAGES_PER_BLK, hdr_out, 0, 0x200U, &ecc) || ecc == 2)
+			continue;
+		if (memcmp(hdr_out + 0xf4, imagic, 16))
+			continue;
+		if (crc32(0, hdr_out, 0xa4) != rd_le32_unaligned(hdr_out + 0xa4) ||
+		    crc32(0, hdr_out, 0x1fc) != rd_le32_unaligned(hdr_out + 0x1fc))
+			continue;
+		if (hdr_flash_off_out)
+			*hdr_flash_off_out = foff;
+		if (serial_out)
+			*serial_out = rd_le32_unaligned(hdr_out + 0x1f4);
+		return 0;
+	}
+	return -ENOENT;
+}
+
+static int sr1010_stage_encrypted_fit(u8 *stage, u32 stage_cap, u32 *k_off_out,
+				      u32 *read_len_out, const char **kind_out,
+				      bool header_only)
+{
+	const u32 slots[2] = { BOARD_STAGE2_SLOT1_OFF, BOARD_STAGE2_SLOT2_OFF };
+	const u32 slot_spans[2] = { 0x02900000U, 0x02900000U };
+	u8 hdrs[2][0x200];
+	u32 hdr_offs[2] = { 0, 0 }, serials[2] = { 0, 0 };
+	bool valid[2] = { false, false };
+	u32 flash_tot = ZWRT_FLASH_TOTAL;
+	int best = -1, s;
+
+	g_sr1010_versioninfo_valid = false;
+	for (s = 0; s < 2; s++) {
+		u32 span;
+		if (!slots[s] || slots[s] >= flash_tot)
+			continue;
+		span = min_t(u32, slot_spans[s], flash_tot - slots[s]);
+		if (!sr1010_scan_slot_hdr(slots[s], span, hdrs[s], &hdr_offs[s], &serials[s])) {
+			valid[s] = true;
+			if (best < 0 || serials[s] > serials[best])
+				best = s;
+		}
+	}
+	if (best < 0)
+		return -ENOENT;
+
+	{
+		const u8 *h = hdrs[best];
+		u32 k_sz = rd_le32_unaligned(h + 0x34);
+		u32 k_fofs = rd_le32_unaligned(h + 0x38);
+		u32 k_crc = rd_le32_unaligned(h + 0x3c);
+		u32 fs_sz = rd_le32_unaligned(h + 0x40);
+		u32 fs_fofs = rd_le32_unaligned(h + 0x44);
+		/* On-flash kernel always follows 0x180000 Stage-2 + 32B KERNEL_MAGIC (= 0x180020);
+		 * signed OEM packages set header_offset=0x100 so k_fofs=0x180334 (body_ofs=0x314),
+		 * while unsigned sr1010-mkfw.py packages set k_fofs=0x180234 (body_ofs=0x214).
+		 */
+		u32 k_rel = BOARD_STAGE2_SKIP_BYTES + 0x20U;
+		u32 body_ofs = (k_fofs >= k_rel) ? (k_fofs - k_rel) : 0x214U;
+		u32 k_flash_off = slots[best] + k_rel;
+		u32 span = min_t(u32, slot_spans[best], flash_tot - slots[best]);
+		u32 lim = header_only ? 0x02000000U : stage_cap;
+
+		(void)body_ofs;
+		if (k_sz < 0x100U || (k_sz & 15U) || k_sz > lim || k_rel >= span)
+			return -EINVAL;
+		if (k_off_out)
+			*k_off_out = k_flash_off;
+		if (header_only) {
+			u8 blk64[64];
+			if (zx_nand_read_skip_bad(k_flash_off, span - k_rel, blk64, sizeof(blk64)))
+				return -EIO;
+			sr1010_aes128_ecb_decrypt(blk64, sizeof(blk64));
+			if (be32_to_cpup((const __be32 *)blk64) != 0xd00dfeedU)
+				return -ENOENT;
+			if (read_len_out)
+				*read_len_out = k_sz;
+			if (kind_out)
+				*kind_out = "SR1010-AES-FIT";
+			return 0;
+		}
+		if (zx_nand_read_skip_bad(k_flash_off, span - k_rel, stage, k_sz))
+			return -EIO;
+		if (crc32(0, stage, k_sz) != k_crc) {
+			printf("zwrt_boot: SR1010 slot%d kernel CRC mismatch\n", best);
+			return -EBADMSG;
+		}
+		sr1010_aes128_ecb_decrypt(stage, k_sz);
+		if (be32_to_cpup((const __be32 *)stage) != 0xd00dfeedU) {
+			printf("zwrt_boot: SR1010 decrypted FIT magic invalid\n");
+			return -EBADMSG;
+		}
+		/* Build stock-compatible 1400B /chosen/versioninfo for zx279133_get_bootinfo() */
+		memset(g_sr1010_versioninfo, 0, sizeof(g_sr1010_versioninfo));
+		wr_le32_unaligned(g_sr1010_versioninfo + 0x00, 0xccccccccU);
+		wr_le32_unaligned(g_sr1010_versioninfo + 0x04, 0x55555555U);
+		wr_le32_unaligned(g_sr1010_versioninfo + 0x08, 0xaaaaaaaaU);
+		wr_le32_unaligned(g_sr1010_versioninfo + 0x0c, 0x11111111U);
+		wr_le32_unaligned(g_sr1010_versioninfo + 0x38, (valid[0] && valid[1]) ? 2U : (u32)(best + 1));
+		wr_le32_unaligned(g_sr1010_versioninfo + 0x3c, (u32)best);
+		wr_le32_unaligned(g_sr1010_versioninfo + 0x134, (u32)best);
+		for (s = 0; s < 2; s++) {
+			u8 *rec = g_sr1010_versioninfo + 0x13c + (u32)s * 0x21cU;
+			if (!valid[s]) {
+				wr_le32_unaligned(rec, 1U);
+				continue;
+			}
+			u32 r_kfofs = rd_le32_unaligned(hdrs[s] + 0x38);
+			u32 r_body_ofs = (r_kfofs >= k_rel) ? (r_kfofs - k_rel) : 0x214U;
+			u32 r_fsfofs = rd_le32_unaligned(hdrs[s] + 0x44);
+			u32 r_fsrel = (r_fsfofs >= r_body_ofs) ? (r_fsfofs - r_body_ofs) : 0U;
+			wr_le32_unaligned(rec + 0x00, 0U);
+			wr_le32_unaligned(rec + 0x08, hdr_offs[s]);
+			wr_le32_unaligned(rec + 0x10, slots[s]);
+			wr_le32_unaligned(rec + 0x14, slots[s] + k_rel);
+			wr_le32_unaligned(rec + 0x18, rd_le32_unaligned(hdrs[s] + 0x40) ? (slots[s] + r_fsrel) : 0U);
+			memcpy(rec + 0x1c, hdrs[s], 0x200U);
+		}
+		(void)fs_sz; (void)fs_fofs;
+		g_sr1010_versioninfo_valid = true;
+		if (read_len_out)
+			*read_len_out = k_sz;
+		if (kind_out)
+			*kind_out = "SR1010-AES-FIT";
+		return 0;
+	}
+}
+#endif /* BOARD_SR1010_AES_FIT */
+
+/*
  * Unified Flash / Single-UBI Kernel Stage Loader:
  *   1) If G76P defines a raw 'kernel' MTD partition, reads FIT / ZXBOOT-FIT from it.
  *   2) Otherwise (e.g. 'openwrt-single-ubi' preset where only 'ubi' exists), scans
@@ -2061,32 +2490,31 @@ static int zwrt_stage_flash_kernel(u8 *stage, u32 stage_cap, u32 *k_off_out,
 
 	if ((!zwpt_get_part("kernel", &k_off, &k_sz) ||
 	     !zwpt_get_part("kernel1", &k_off, &k_sz)) && k_sz >= 0x1000U) {
-		if (k_off_out)
-			*k_off_out = k_off;
-		if (zx_nand_read_skip_bad(k_off, k_sz, stage, 0x1000U))
-			return -EIO;
-		if (!zwrt_inspect_kernel_header(stage, min_t(u32, k_sz, stage_cap), &read_len, &kind))
-			return -ENOENT;
-		if (!header_only) {
-			if (zx_nand_read_skip_bad(k_off, k_sz, stage, read_len))
-				return -EIO;
-			if (!strcmp(kind, "FIT") || !strcmp(kind, "ZXBOOT-FIT")) {
-				u32 f_ofs = !strcmp(kind, "ZXBOOT-FIT") ? rd_le32_unaligned(stage + 23 * 4) : 0U;
-				u32 cap_lim = min_t(u32, k_sz, stage_cap);
-				u32 full_fit = (f_ofs < read_len) ?
-					       (f_ofs + calc_fit_full_size(stage + f_ofs, cap_lim - f_ofs)) : read_len;
-				if (full_fit > read_len && full_fit <= cap_lim) {
-					if (zx_nand_read_skip_bad(k_off, k_sz, stage, full_fit))
-						return -EIO;
-					read_len = full_fit;
+		if (!zx_nand_read_skip_bad(k_off, k_sz, stage, 0x1000U) &&
+		    zwrt_inspect_kernel_header(stage, min_t(u32, k_sz, stage_cap), &read_len, &kind)) {
+			if (k_off_out)
+				*k_off_out = k_off;
+			if (!header_only) {
+				if (zx_nand_read_skip_bad(k_off, k_sz, stage, read_len))
+					return -EIO;
+				if (!strcmp(kind, "FIT") || !strcmp(kind, "ZXBOOT-FIT")) {
+					u32 f_ofs = !strcmp(kind, "ZXBOOT-FIT") ? rd_le32_unaligned(stage + 23 * 4) : 0U;
+					u32 cap_lim = min_t(u32, k_sz, stage_cap);
+					u32 full_fit = (f_ofs < read_len) ?
+						       (f_ofs + calc_fit_full_size(stage + f_ofs, cap_lim - f_ofs)) : read_len;
+					if (full_fit > read_len && full_fit <= cap_lim) {
+						if (zx_nand_read_skip_bad(k_off, k_sz, stage, full_fit))
+							return -EIO;
+						read_len = full_fit;
+					}
 				}
 			}
+			if (read_len_out)
+				*read_len_out = read_len;
+			if (kind_out)
+				*kind_out = kind;
+			return 0;
 		}
-		if (read_len_out)
-			*read_len_out = read_len;
-		if (kind_out)
-			*kind_out = kind;
-		return 0;
 	}
 
 	if (!zwpt_get_part("ubi", &k_off, &k_sz) &&
@@ -2116,6 +2544,11 @@ static int zwrt_stage_flash_kernel(u8 *stage, u32 stage_cap, u32 *k_off_out,
 			*kind_out = kind;
 		return 0;
 	}
+
+#if BOARD_SR1010_AES_FIT
+	if (!sr1010_stage_encrypted_fit(stage, stage_cap, k_off_out, read_len_out, kind_out, header_only))
+		return 0;
+#endif
 
 	return -ENOENT;
 }
